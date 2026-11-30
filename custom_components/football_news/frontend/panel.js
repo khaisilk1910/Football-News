@@ -690,7 +690,7 @@ class FootballNewsPanel extends HTMLElement {
     return line;
   }
   diagnosticText() {
-    return `Football News frontend 2026.11.30.1\nServer: ${this._serverVersion||'no_response'}\n` +
+    return `Football News frontend 2026.11.30.2\nServer: ${this._serverVersion||'no_response'}\n` +
       `HA hass: ${Boolean(this._hass)}, socket: ${Boolean(this._hass?.connection)}, ` +
       `loaded: ${this._receivedSnapshot}, leagues: ${this.leagues().length}, ` +
       `store: ${this._cacheSource||'unknown'}, trace: ${this._lastTrace||'none'}\n` +
@@ -958,7 +958,31 @@ class FootballNewsPanel extends HTMLElement {
   // has been created, without another property assignment reaching the child.
   // Recover ONLY from the real same-page ha-panel-custom owner (never cookies,
   // tokens, browser-side caches, or a new session).
+  // When HA creates <football-news-panel> before its module finishes loading,
+  // it can set element.hass as an OWN data property on the un-upgraded tag.
+  // An own property shadows the prototype's `set hass` even after custom
+  // element upgrade. That precisely explains a host_hass_recovered event
+  // followed by no_ha_session, without any intervening hass_updated event.
+  // Migrate that value to our internal session, then remove the shadow so
+  // subsequent HA property updates invoke the setter normally.
+  adoptPreUpgradeHass() {
+    const descriptor = Object.getOwnPropertyDescriptor(this, 'hass');
+    if (!descriptor) return false;
+    let injected;
+    try {
+      injected = 'value' in descriptor ? descriptor.value : descriptor.get?.call(this);
+    } catch { injected = undefined; }
+    const cleared = Reflect.deleteProperty(this, 'hass');
+    this.diagnostic('hass_shadow_detected', `cleared=${cleared} socket=${Boolean(injected?.connection)}`);
+    // Use the implementation directly even if a third-party host installed an
+    // unconfigurable own property that cannot be removed.
+    if (injected !== undefined && (injected !== this._hass ||
+        this._observedConnection !== (injected?.connection || null)))
+      this.updateHass(injected);
+    return true;
+  }
   recoverHassFromHost() {
+    this.adoptPreUpgradeHass();
     const host = this.closest?.('ha-panel-custom');
     const candidate = host?.hass;
     if (!candidate) return Boolean(this._hass);
@@ -967,16 +991,17 @@ class FootballNewsPanel extends HTMLElement {
     if (!usable) return Boolean(this._hass);
     if (candidate !== this._hass || this._observedConnection !== (candidate.connection || null)) {
       this.diagnostic('host_hass_recovered', `socket=${Boolean(candidate.connection)}`);
-      this.hass = candidate;
+      this.updateHass(candidate);
     }
-    return true;
+    return Boolean(this._hass);
   }
   // The official HA custom-panel API accepts either individual properties or
   // a setProperties({hass, narrow, ...}) batch. Support both delivery paths.
   setProperties(properties) {
     if (!properties || typeof properties !== 'object') return;
+    this.adoptPreUpgradeHass();
     if (Object.prototype.hasOwnProperty.call(properties, 'hass'))
-      this.hass = properties.hass;
+      this.updateHass(properties.hass);
     if (Object.prototype.hasOwnProperty.call(properties, 'narrow'))
       this.narrow = properties.narrow;
     if (Object.prototype.hasOwnProperty.call(properties, 'route'))
@@ -995,7 +1020,9 @@ class FootballNewsPanel extends HTMLElement {
       'chưa nhận được phiên kết nối HA (không phải thông báo từ chối quyền)' :
       'HA session not yet received (this is not a permission denial)';
   }
-  set hass(hass) {
+  get hass() { return this._hass; }
+  set hass(hass) { this.updateHass(hass); }
+  updateHass(hass) {
     const firstAssignment = !this._hass && !!hass;
     // HA sometimes mutates the same hass object while replacing its socket.
     // Comparing against this._hass.connection misses that transition.
@@ -1285,8 +1312,8 @@ class FootballNewsPanel extends HTMLElement {
           }
         }, Math.min(125000, this._espnWaitSeconds * 1000 + 1200));
       }
-      if (this._serverVersion && this._serverVersion !== '2026.11.30.1') {
-        console.warn('[Football News] Frontend/backend mismatch:', '2026.11.30.1', this._serverVersion);
+      if (this._serverVersion && this._serverVersion !== '2026.11.30.2') {
+        console.warn('[Football News] Frontend/backend mismatch:', '2026.11.30.2', this._serverVersion);
       }
       // HA can dispatch its custom panel before config entries have been
       // restored. Probe a few times before showing the real empty-setup guide.
@@ -2499,7 +2526,7 @@ class FootballNewsPanel extends HTMLElement {
       ${body||(!setupNotice && noSavedData?
         `<section class="fn-hydration" role="status" aria-live="polite"><div><strong>${esc(this.locale==='vi'?'Chưa có dữ liệu đã lưu trên Home Assistant':'No saved Home Assistant data yet')}</strong><p>${esc(this._espnWaitSeconds>0?`Lần đầu cài đặt hoặc cache không còn hợp lệ. Đang ưu tiên kiểm tra HA Store; ESPN sẽ được thử sau khoảng ${Math.ceil(this._espnWaitSeconds)} giây. Bạn có thể ở nguyên trang.`:'Đã kiểm tra HA Store nhưng chưa có dữ liệu hợp lệ. Đang chờ ESPN đồng bộ lần đầu; trang sẽ tự hiển thị khi nhận được kết quả.')}</p><button type="button" data-restore-cache>Đọc lại cache HA</button></div></section>`:
         !setupNotice && !liveFeedReady && (this._needsHydration || this.tab==='overview')?
-        `<section class="fn-hydration" role="status" aria-live="polite"><span class="fn-hydration-spinner" aria-hidden="true"></span><div><strong>${esc(this.locale==='vi'?'Đang khôi phục dữ liệu từ Home Assistant':'Restoring data from Home Assistant')}</strong><p>${esc(this.locale==='vi'?'Đang đọc dữ liệu đã lưu trên HA. Trang tự thử lại nếu giải đấu chưa sẵn sàng, không cần thoát ra vào lại.':'Reading the HA-saved snapshot. This page retries automatically without navigation.')}</p><button type="button" data-restore-cache>${esc(this.locale==='vi'?'Đọc lại dữ liệu đã lưu':'Retry saved data')}</button> <button type="button" data-toggle-diagnostics>Log chẩn đoán</button><p class="fn-ha-status">${esc(this.locale==='vi'?'Trạng thái máy chủ':'Server status')}: ${esc(this._serverVersion||'chưa phản hồi')} · ${esc(this._serverStatus?`Giải HA: ${this._serverStatus.native_entries}; cache có dữ liệu: ${this._serverStatus.restored_feeds}`:(this.error||this.haConnectionDiagnostic()))}</p>${this._serverVersion && this._serverVersion!=='2026.11.30.1'?`<p class="warn">Phiên bản frontend/backend không khớp. Hãy khởi động lại HA và xóa cache trang.</p>`:''}</div></section>`:
+        `<section class="fn-hydration" role="status" aria-live="polite"><span class="fn-hydration-spinner" aria-hidden="true"></span><div><strong>${esc(this.locale==='vi'?'Đang khôi phục dữ liệu từ Home Assistant':'Restoring data from Home Assistant')}</strong><p>${esc(this.locale==='vi'?'Đang đọc dữ liệu đã lưu trên HA. Trang tự thử lại nếu giải đấu chưa sẵn sàng, không cần thoát ra vào lại.':'Reading the HA-saved snapshot. This page retries automatically without navigation.')}</p><button type="button" data-restore-cache>${esc(this.locale==='vi'?'Đọc lại dữ liệu đã lưu':'Retry saved data')}</button> <button type="button" data-toggle-diagnostics>Log chẩn đoán</button><p class="fn-ha-status">${esc(this.locale==='vi'?'Trạng thái máy chủ':'Server status')}: ${esc(this._serverVersion||'chưa phản hồi')} · ${esc(this._serverStatus?`Giải HA: ${this._serverStatus.native_entries}; cache có dữ liệu: ${this._serverStatus.restored_feeds}`:(this.error||this.haConnectionDiagnostic()))}</p>${this._serverVersion && this._serverVersion!=='2026.11.30.2'?`<p class="warn">Phiên bản frontend/backend không khớp. Hãy khởi động lại HA và xóa cache trang.</p>`:''}</div></section>`:
         `<div class="quiet">${esc(this.t(this.tab==='live'?'noLive':'none'))}</div>`)}
                 </div>
                 <div class="fn-dialog-host">${this.modalMarkup()}</div>
