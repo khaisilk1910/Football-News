@@ -102,8 +102,9 @@ def _start_panel_cache_warm(hass: HomeAssistant, known_entries: list) -> None:
                         snapshots[result[0]] = result[1]
             state["panel_cache_warm_entries"] = entries
             state["panel_cache_warm_snapshots"] = snapshots
+            state["panel_cache_warm_at"] = monotonic()
             ready = sum(bool(item) for item in snapshots.values())
-            _LOGGER.info("Football News panel HA Store warm completed: leagues=%d disk_snapshots=%d",
+            _LOGGER.info("FN-FIRST-OPEN [prewarm] HA Store ready leagues=%d saved_snapshots=%d",
                          len(entries), ready)
         except Exception:
             _LOGGER.exception("Football News initial panel cache warm failed")
@@ -116,14 +117,22 @@ def _start_panel_cache_warm(hass: HomeAssistant, known_entries: list) -> None:
     creator = getattr(hass, "async_create_task", asyncio.create_task)
     state["panel_cache_warm_task"] = creator(warm())
 
-@websocket_api.websocket_command({"type": "football_news/data", probatio.Optional("entry_id"): str, probatio.Optional("fast"): bool, probatio.Optional("store_refresh"): bool})
+@websocket_api.websocket_command({"type": "football_news/data", probatio.Optional("entry_id"): str, probatio.Optional("fast"): bool, probatio.Optional("store_refresh"): bool, probatio.Optional("trace_id"): str})
 @websocket_api.async_response
 async def ws_get_data(hass: HomeAssistant, connection, msg):
     """Authenticated frontend snapshot, without leaking Zalo destination IDs."""
+    from time import monotonic as clock
     # Settings can already contain six leagues while their async_setup_entry
     # is loading/retrying. The config-entry registry, not hass.data runtimes,
     # is the source of truth for the configured count.
     configured = list(hass.config_entries.async_entries(DOMAIN))
+    # Short, anonymous client-side reference: no HA user, token or device ID.
+    raw_trace = msg.get("trace_id", "")
+    trace = raw_trace[:48] if isinstance(raw_trace, str) and raw_trace[:48].replace("-", "").replace("_", "").isalnum() else "server"
+    started_at = clock()
+    if msg.get("fast") or msg.get("store_refresh"):
+        _LOGGER.info("FN-FIRST-OPEN [%s] WS received fast=%s disk_refresh=%s native_entries=%d",
+                     trace, bool(msg.get("fast")), bool(msg.get("store_refresh")), len(configured))
     # On the first sidebar visit HA can still be restoring its config-entry
     # registry. A bounded local wait only affects this WebSocket request, never
     # Home Assistant startup; no ESPN/network request is made here.
@@ -166,6 +175,14 @@ async def ws_get_data(hass: HomeAssistant, connection, msg):
         state["panel_store_first_read_key"] = key
 
         def store_finished(task):
+            # Keep the successfully read shared HA Store snapshot available to
+            # first-open clients while a later disk refresh is still pending.
+            # This is never browser/device RAM and never stops a fresh disk read.
+            if state.get("panel_store_first_read_task") is task:
+                try:
+                    state["panel_store_last_completed"] = (key, clock(), task.result())
+                except Exception:
+                    _LOGGER.exception("FN-FIRST-OPEN [%s] background disk read failed", trace)
             # Only an unfinished WebSocket request needs a wake-up event.
             # Broadcasting on every normal read would cause a retry loop.
             waiting = state.get("panel_store_first_read_waiters", set())
@@ -181,27 +198,91 @@ async def ws_get_data(hass: HomeAssistant, connection, msg):
                 bus.async_fire(f"{DOMAIN}_data_updated", {"phase": "store_read_complete"})
 
         store_task.add_done_callback(store_finished)
-    try:
-        configured, saved, store_status = await asyncio.wait_for(
-            asyncio.shield(store_task), timeout=6 if msg.get("fast") else 10)
-    except asyncio.TimeoutError:
-        # The disk task stays alive, but the browser gets a *real* HA response
-        # with whatever the coordinator has, rather than being stuck forever.
-        state.setdefault("panel_store_first_read_waiters", set()).add(store_task)
-        saved = {}
-        store_status = {"store_attempted": len(configured), "store_restored": 0,
-                        "store_errors": 0, "registry_fallback": False,
-                        "recovery_fallback": False, "store_pending": True}
-        _LOGGER.warning("Football News HA Store read still pending; returning coordinator snapshot "
-                        "to first-view WebSocket (configured=%d)", len(configured))
-    except Exception:
-        saved = {}
-        store_status = {"store_attempted": len(configured), "store_restored": 0,
-                        "store_errors": 1, "registry_fallback": False,
-                        "recovery_fallback": False, "store_pending": False}
-        _LOGGER.exception("Football News HA Store first-view read failed")
+    # Prewarmed data was read from the SAME server-side HA Store during
+    # integration startup. Serve it immediately on a cold FIRST view while the
+    # forced disk revalidation continues; the completion event updates all
+    # clients. Never use a browser cache or arbitrary coordinator RAM here.
+    warm = state.get("panel_cache_warm_snapshots") or {}
+    warm_age = clock() - state.get("panel_cache_warm_at", -10000)
+    warm_entries = state.get("panel_cache_warm_entries") or []
+    active_entries = list(configured)
+    # A WebSocket can arrive while HA's native config-entry registry contains
+    # only some leagues. Merge previously verified HA Store entries by league.
+    known_codes = {item.data.get("league") for item in active_entries}
+    for warm_entry in warm_entries:
+        code = warm_entry.data.get("league")
+        if code and code not in known_codes:
+            active_entries.append(warm_entry)
+            known_codes.add(code)
+    warm_ready = (msg.get("fast") and not msg.get("store_refresh") and
+                  not store_task.done() and warm_age < 120 and any(
+        warm.get(item.entry_id) for item in active_entries))
+    if warm_ready:
+        configured = active_entries
+        saved = {item.entry_id: warm[item.entry_id] for item in configured
+                 if warm.get(item.entry_id)}
+        store_status = {"store_attempted": len(configured), "store_restored": len(saved),
+                        "store_errors": 0, "registry_fallback": bool(not key),
+                        "recovery_fallback": False, "store_pending": not store_task.done(),
+                        "shared_disk_snapshot": True, "prewarmed_store": True}
+        if not store_task.done():
+            state.setdefault("panel_store_first_read_waiters", set()).add(store_task)
+        _LOGGER.info("FN-FIRST-OPEN [%s] instant HA Store prewarm hit leagues=%d age_ms=%d "
+                     "background_revalidation=%s", trace, len(saved), int(warm_age*1000),
+                     not store_task.done())
+    else:
+        try:
+            configured, saved, store_status = await asyncio.wait_for(
+                asyncio.shield(store_task), timeout=6 if msg.get("fast") else 10)
+        except asyncio.TimeoutError:
+            # The disk task stays alive, but the browser gets a *real* HA response
+            # with whatever the coordinator has, rather than being stuck forever.
+            state.setdefault("panel_store_first_read_waiters", set()).add(store_task)
+            saved = {}
+            store_status = {"store_attempted": len(configured), "store_restored": 0,
+                            "store_errors": 0, "registry_fallback": False,
+                            "recovery_fallback": False, "store_pending": True}
+            # Share last successfully read HA Storage snapshot during a delayed
+            # disk read. Do not depend on coordinator RAM or a browser-local cache.
+            # Fresh reads still run and their completion notifies every open device.
+            prior = state.get("panel_store_last_completed")
+            if prior and prior[0] == key and clock() - prior[1] <= 90:
+                configured, saved, old_status = prior[2]
+                store_status.update(old_status)
+                store_status["store_pending"] = True
+                store_status["shared_disk_snapshot"] = True
+            elif state.get("panel_cache_warm_snapshots") and clock() - state.get("panel_cache_warm_at", -10000) < 120:
+                warm_entries = state.get("panel_cache_warm_entries", [])
+                saved = dict(state["panel_cache_warm_snapshots"])
+                if warm_entries and not configured:
+                    configured = list(warm_entries)
+                store_status["store_restored"] = sum(bool(saved.get(item.entry_id)) for item in configured)
+                store_status["shared_disk_snapshot"] = True
+            _LOGGER.warning("FN-FIRST-OPEN [%s] disk read pending after %d ms; "
+                            "native_entries=%d disk_fallback=%d",
+                            trace, int((clock()-started_at)*1000), len(configured),
+                            store_status["store_restored"])
+        except Exception:
+            saved = {}
+            store_status = {"store_attempted": len(configured), "store_restored": 0,
+                            "store_errors": 1, "registry_fallback": False,
+                            "recovery_fallback": False, "store_pending": False}
+            _LOGGER.exception("Football News HA Store first-view read failed")
     runtimes = hass.data.get(DOMAIN, {}).get("entries", {})
     leagues = competition_snapshot(configured, runtimes, LEAGUES, saved)
+    ready_count = sum(bool(row.get("ready")) for row in leagues)
+    if msg.get("fast") or msg.get("store_refresh") or not ready_count:
+        _LOGGER.info("FN-FIRST-OPEN [%s] snapshot prepared ms=%d leagues=%d ready=%d "
+                     "store_restored=%d pending=%s errors=%d source=%s",
+                     trace, int((clock()-started_at)*1000), len(leagues),
+                     ready_count, store_status.get("store_restored",0),
+                     bool(store_status.get("store_pending")), store_status.get("store_errors",0),
+                     "ha_store" if store_status.get("store_restored") else "not_disk")
+    response_trace = {"trace_id": trace,
+                      "elapsed_ms": int((clock()-started_at)*1000),
+                      "ready_leagues": ready_count,
+                      "disk_snapshot": bool(store_status.get("store_restored")),
+                      "disk_pending": bool(store_status.get("store_pending"))}
     if msg.get("fast"):
         selected = next((row for row in leagues if row.get("ready")), None) or (leagues[0] if leagues else {})
         cache_ready = any(row.get("ready") for row in leagues)
@@ -227,6 +308,7 @@ async def ws_get_data(hass: HomeAssistant, connection, msg):
                 for runtime in runtimes.values() if isinstance(runtime, dict) and
                 callable(getattr(runtime.get("coordinator"), "espn_wait_seconds", None))), default=0),
             "backend_version": VERSION,
+            "diagnostic_trace": response_trace,
             "recovery_status": {"native_entries": len(hass.config_entries.async_entries(DOMAIN)),
                 "restored_feeds": sum(bool(row.get("fixtures") or row.get("standings") or row.get("news")) for row in leagues),
                 **store_status},
@@ -296,6 +378,7 @@ async def ws_get_data(hass: HomeAssistant, connection, msg):
         "registry_source": "saved_cache_files" if store_status["recovery_fallback"] else (
             "saved_ha" if registry_fallback else "config_entries"),
         "backend_version": VERSION,
+        "diagnostic_trace": response_trace,
         "cache_source": "ha_store" if store_status["store_restored"] else "memory" if any(row.get("ready") for row in leagues) else "none",
         "cache_state": ("available" if any(row.get("ready") for row in leagues) else
                         "restoring" if store_status.get("store_pending") else
@@ -760,7 +843,10 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         schema=vol.Schema({vol.Required("event_id"): str, vol.Optional("entry_id"): str}),
         supports_response=SupportsResponse.ONLY,
     )
-    _LOGGER.info("Football News %s ready: HA Store is authoritative; no startup ESPN I/O", VERSION)
+    # Start a shared, asynchronous HA Store hydration at integration startup,
+    # not at the first browser/Android panel visit. No ESPN network access.
+    _start_panel_cache_warm(hass, list(hass.config_entries.async_entries(DOMAIN)))
+    _LOGGER.info("Football News %s ready: HA Store prewarm scheduled; no startup ESPN I/O", VERSION)
     return True
 
 
@@ -787,6 +873,9 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     hass.data.setdefault(DOMAIN, {"entries": {}})["entries"][entry.entry_id] = {
         "entry": entry, "coordinator": coordinator, "notifier": notifier,
     }
+    # If the index was empty at async_setup, warm the real entry's durable
+    # snapshot as soon as HA begins configuring it.
+    _start_panel_cache_warm(hass, [entry])
     # IMPORTANT: finish the LOCAL .storage restore before any platform setup or
     # background ESPN task can observe an empty coordinator. This reads only
     # Home Assistant's disk, never the network. The WebSocket cold-cache path

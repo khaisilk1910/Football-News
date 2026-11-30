@@ -104,9 +104,23 @@ class FootballDiskCache:
                             self.league, type(err).__name__)
             return {"datasets": {}, "updated_at": {}}
         result = validated_snapshot(document, self.league, season=self.season)
-        if document is not None and not result["datasets"]:
-            _LOGGER.debug("Football News disk cache expired/invalid league=%s season=%s",
+        # Debug only public competition metadata. Never log HA tokens, saved
+        # payload rows or the Home Assistant account identity.
+        feeds = sorted(name for name in ("fixtures", "standings", "news")
+                       if result["datasets"].get(name))
+        if document is None:
+            _LOGGER.debug("FN-FIRST-OPEN [storage] league=%s file=missing season=%s",
                           self.league, self.season)
+        elif not result["datasets"]:
+            reason = ("schema" if not isinstance(document, dict) or document.get("schema") != 1
+                      else "league_mismatch" if document.get("league") != self.league
+                      else "season_mismatch" if document.get("season") != self.season
+                      else "expired_or_empty_datasets")
+            _LOGGER.warning("FN-FIRST-OPEN [storage] league=%s rejected=%s expected_season=%s",
+                            self.league, reason, self.season)
+        else:
+            _LOGGER.debug("FN-FIRST-OPEN [storage] league=%s valid_feeds=%s season=%s",
+                          self.league, ",".join(feeds), self.season)
         return result
 
     def schedule_save(self, data: dict[str, list[dict]], updates: dict[str, str],

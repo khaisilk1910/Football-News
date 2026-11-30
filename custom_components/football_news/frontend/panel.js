@@ -615,6 +615,11 @@ class FootballNewsPanel extends HTMLElement {
     this._onLiveEvent = event => this.receiveLiveEvent(event?.data);
     this.savingFavourite = false;
     this._hass = null;
+    this._diagEvents = [];
+    this._diagOpen = false;
+    this._diagSession = `fn-${Date.now().toString(36)}`;
+    this._diagSequence = 0;
+    this._lastTrace = '';
     this._onVisibility = () => {if (!document.hidden) void this.load({force:this._loading && Date.now()-this._lastAttempt>2500});};
     this._onOnline = () => {void this.load({force:this._loading && Date.now()-this._lastAttempt>2500});};
     this._onLeadersUpdated = event => {
@@ -674,6 +679,32 @@ class FootballNewsPanel extends HTMLElement {
         row.hidden = !row.dataset.teamName.toLocaleLowerCase().includes(this._searchTeam);
       });
     });
+  }
+  // Local ring buffer contains ONLY connection state, phases, timings and
+  // league counts; never log a token, account ID, full WS message or payload.
+  diagnostic(phase, details = '') {
+    const line = `${new Date().toISOString()} [${this._diagSession}] ${phase}${details ? ' | ' + details : ''}`;
+    this._diagEvents.push(line);
+    if (this._diagEvents.length > 100) this._diagEvents.shift();
+    if (typeof console !== 'undefined') console.info('[Football News][DIAG]', line);
+    return line;
+  }
+  diagnosticText() {
+    return `Football News frontend 2026.11.30.1\nServer: ${this._serverVersion||'no_response'}\n` +
+      `HA hass: ${Boolean(this._hass)}, socket: ${Boolean(this._hass?.connection)}, ` +
+      `loaded: ${this._receivedSnapshot}, leagues: ${this.leagues().length}, ` +
+      `store: ${this._cacheSource||'unknown'}, trace: ${this._lastTrace||'none'}\n` +
+      `server_debug: ${this._serverDiagnostic ? JSON.stringify(this._serverDiagnostic) : 'none'}\n` +
+      `storage_status: ${this._serverStatus ? JSON.stringify(this._serverStatus) : 'none'}\n` +
+      this._diagEvents.join('\n');
+  }
+  diagnosticMarkup() {
+    if (!this._diagOpen) return '';
+    return `<section class="fn-trace" role="region" aria-label="Football News diagnostic">` +
+      `<div class="fn-trace-bar"><strong>Football News · Log chẩn đoán</strong>` +
+      `<button type="button" data-copy-diagnostics>Sao chép log</button>` +
+      `<button type="button" data-toggle-diagnostics>Đóng</button></div>` +
+      `<pre>${esc(this.diagnosticText())}</pre></section>`;
   }
   // Home Assistant is the single durable source of truth for preferences.
   // Field-level writes are serialized to avoid racing two quick UI changes.
@@ -934,8 +965,10 @@ class FootballNewsPanel extends HTMLElement {
     const usable = typeof candidate.callWS === 'function' ||
       typeof candidate.connection?.sendMessagePromise === 'function';
     if (!usable) return Boolean(this._hass);
-    if (candidate !== this._hass || this._observedConnection !== (candidate.connection || null))
+    if (candidate !== this._hass || this._observedConnection !== (candidate.connection || null)) {
+      this.diagnostic('host_hass_recovered', `socket=${Boolean(candidate.connection)}`);
       this.hass = candidate;
+    }
     return true;
   }
   // The official HA custom-panel API accepts either individual properties or
@@ -970,6 +1003,8 @@ class FootballNewsPanel extends HTMLElement {
     const changed = !!this._hass && this._observedConnection !== nextConnection;
     this._observedConnection = nextConnection;
     this._hass = hass;
+    if (firstAssignment || changed || !hass)
+      this.diagnostic('hass_updated', `first=${firstAssignment} socket_changed=${changed} socket=${Boolean(nextConnection)}`);
     if (changed) {
       // A request on the old WebSocket may never resolve. Release its lock
       // immediately and reject late results from the disconnected session.
@@ -1000,6 +1035,7 @@ class FootballNewsPanel extends HTMLElement {
   }
   set narrow(narrow) { this._narrow = Boolean(narrow); }
   connectedCallback() {
+    this.diagnostic('panel_connected', `hass=${Boolean(this._hass)}`);
     this.render();
     // Prefer the already-authenticated custom-panel host on the FIRST visit;
     // never wait for a sidebar round trip to trigger the hass setter.
@@ -1039,6 +1075,7 @@ class FootballNewsPanel extends HTMLElement {
     this._matchDetailTimer = setInterval(() => {void this.refreshLiveMatchDetail();}, 15000);
   }
   disconnectedCallback() {
+    this.diagnostic('panel_disconnected', `loading=${this._loading}`);
     this.unsubscribeSharedUpdates();
     clearInterval(this._timer);
     clearInterval(this._matchDetailTimer);
@@ -1106,13 +1143,15 @@ class FootballNewsPanel extends HTMLElement {
     return {fixtures:sorted, news, standings:leagues.length === 1 ? (leagues[0].standings || []) : [],
       favouriteFixtures:sorted.filter(isFavourite)};
   }
-  async request(message, timeoutMs=12000) {
+  async request(message, timeoutMs=12000, direct=false) {
     // HA 2026 shared WebSocket; legacy callWS remains supported.
     let pending;
     // Home Assistant's public hass.callWS facade follows the active frontend
     // connection. Prefer it over the lower-level connection object, whose
     // identity may be stale during an Android Companion reconnect.
-    if (typeof this._hass?.callWS === 'function') pending = this._hass.callWS(message);
+    if (direct && typeof this._hass?.connection?.sendMessagePromise === 'function')
+      pending = this._hass.connection.sendMessagePromise(message);
+    else if (typeof this._hass?.callWS === 'function') pending = this._hass.callWS(message);
     else if (typeof this._hass?.connection?.sendMessagePromise === 'function')
       pending = this._hass.connection.sendMessagePromise(message);
     else throw new Error('WebSocket không khả dụng trong Home Assistant panel');
@@ -1123,6 +1162,41 @@ class FootballNewsPanel extends HTMLElement {
       timer=setTimeout(()=>reject(new Error(`WebSocket timeout (${timeoutMs}ms)`)),timeoutMs);
     })]);}
     finally {if (timer && typeof clearTimeout === 'function') clearTimeout(timer);}
+  }
+  // On the very first panel open a stale hass.callWS facade may hang while
+  // the host's current connection is already usable. Try that connection (or
+  // a fresh disk read) automatically WITHOUT navigating out and back in.
+  firstDiskRequest(message) {
+    const primary = this.request(message, 10300);
+    if (typeof setTimeout !== 'function') return primary;
+    let timer, cancelled = false;
+    const fallback = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        this.diagnostic('ws_first_slow', `trace=${message.trace_id} retry_via=ha_connection`);
+        // Independent HA ping pinpoints an unresponsive socket versus a
+        // stalled Football News command. Never include tokens in diagnostics.
+        void this.request({type:'ping'}, 2200, true).then(() =>
+          this.diagnostic('ha_ping_ok', `trace=${message.trace_id}`), error =>
+          this.diagnostic('ha_ping_failed', `trace=${message.trace_id} ` +
+            String(error?.message||error).slice(0,100)));
+        const other = {type:'football_news/data',store_refresh:true,
+          trace_id:`${message.trace_id}-r`};
+        Promise.resolve().then(() => this.request(other, 14000, true)).then(resolve,reject);
+      }, 5200);
+    });
+    return (async () => {
+      try {
+        // Promise.any accepts the first successful response. Failure of an old
+        // socket will not prevent a new socket from providing HA Store data.
+        return await Promise.any([primary, fallback]);
+      } catch (error) {
+        throw new Error(`First-open WebSocket failed: ${String(error?.errors?.[0]?.message || error?.message || error)}`);
+      } finally {
+        cancelled = true;
+        clearTimeout(timer);
+      }
+    })();
   }
   async load({force=false} = {}) {
     if (!this.isConnected) return;
@@ -1139,10 +1213,17 @@ class FootballNewsPanel extends HTMLElement {
       if (this._retryTimer) {clearTimeout(this._retryTimer);this._retryTimer=null;}
     }
     if (this._loading) return;
-    if (!this._hass) { this.scheduleRetry(); return; }
+    if (!this._hass) {
+      this.diagnostic('no_ha_session', 'waiting_for_host');
+      this.scheduleRetry(); return;
+    }
     this._loading = true;
     const connectionEpoch = this._connectionEpoch;
     this._lastAttempt = Date.now();
+    const trace = `${this._diagSession}-${++this._diagSequence}`;
+    this._lastTrace = trace;
+    this.diagnostic('ws_start', `trace=${trace} force=${force} fast=${!this._fastBootstrapDone} ` +
+      `hass=${Boolean(this._hass)} socket=${Boolean(this._hass?.connection)}`);
     try {
       // First paint reads shared HA Store before coordinator RAM. Both
       // browser reload and Android Companion reopen receive the same saved
@@ -1151,22 +1232,29 @@ class FootballNewsPanel extends HTMLElement {
       const refreshFromDisk = force;
       let data;
       try {
-        data = await this.request({type:'football_news/data',...(fast?{fast:true}:{}),
-          ...(refreshFromDisk?{store_refresh:true}:{})},
-          fast ? 10500 : 14500);
+        const message = {type:'football_news/data',trace_id:trace,
+          ...(fast?{fast:true}:{}),...(refreshFromDisk?{store_refresh:true}:{})};
+        data = fast && !this.leagues().length ? await this.firstDiskRequest(message) :
+          await this.request(message, fast ? 10500 : 14500);
       } catch (error) {
         // Mixed-version Home Assistant frontends may keep an older backend
         // active briefly after updating. Retry the original command rather
         // than requiring the user to leave the sidebar and enter again.
         if (!fast || !/unknown_command|invalid_format|extra keys|not allowed|unknown.*fast/i.test(String(error?.message||error))) throw error;
+        this.diagnostic('ws_legacy_retry', `trace=${trace} error=${String(error?.message||error).slice(0,90)}`);
         data = await this.request({type:'football_news/data'},16000);
       }
       if (connectionEpoch !== this._connectionEpoch || !this.isConnected) return;
       if (!Array.isArray(data?.leagues)) throw new Error('Phản hồi WebSocket thiếu danh sách giải đấu');
+      this.diagnostic('ws_success', `trace=${trace} ms=${Date.now()-this._lastAttempt} ` +
+        `backend=${data.backend_version||'unknown'} leagues=${data.leagues.length} ` +
+        `disk=${data.cache_source||'none'} ready=${data.diagnostic_trace?.ready_leagues??'?'} ` +
+        `pending=${Boolean(data.recovery_status?.store_pending)}`);
       this._fastBootstrapDone = true;
       this._receivedSnapshot = true;
       this._serverVersion = data.backend_version || '';
       this._serverStatus = data.recovery_status || null;
+      this._serverDiagnostic = data.diagnostic_trace || null;
       this._cacheState = data.cache_state || 'restoring';
       this._cacheSource = data.cache_source || 'none';
       // An unfinished HA Store read must get an immediate second WS attempt.
@@ -1174,6 +1262,10 @@ class FootballNewsPanel extends HTMLElement {
       // WebView until the user exits the dashboard and opens it again.
       if (fast && data.recovery_status?.store_pending &&
           !this.hasFootballContent(data.leagues)) this._syncPending = true;
+      if (data.recovery_status?.store_pending) {
+        this.diagnostic('storage_still_reading', `trace=${trace} ` +
+          `saved=${data.recovery_status?.store_restored??0} native=${data.recovery_status?.native_entries??0}`);
+      }
       this._espnWaitSeconds = Math.max(0, Number(data.espn_wait_seconds) || 0);
       this._espnReadyAt = Date.now() + this._espnWaitSeconds * 1000;
       // The backend restores cache before requesting new ESPN data. Optional
@@ -1193,8 +1285,8 @@ class FootballNewsPanel extends HTMLElement {
           }
         }, Math.min(125000, this._espnWaitSeconds * 1000 + 1200));
       }
-      if (this._serverVersion && this._serverVersion !== '2026.11.27.2') {
-        console.warn('[Football News] Frontend/backend mismatch:', '2026.11.27.2', this._serverVersion);
+      if (this._serverVersion && this._serverVersion !== '2026.11.30.1') {
+        console.warn('[Football News] Frontend/backend mismatch:', '2026.11.30.1', this._serverVersion);
       }
       // HA can dispatch its custom panel before config entries have been
       // restored. Probe a few times before showing the real empty-setup guide.
@@ -1281,6 +1373,13 @@ class FootballNewsPanel extends HTMLElement {
     } catch (error) {
       if (connectionEpoch !== this._connectionEpoch || !this.isConnected) return;
       this.error = String(error?.message || 'WebSocket không phản hồi').slice(0, 240);
+      this.diagnostic('ws_failed', `trace=${trace} ms=${Date.now()-this._lastAttempt} error=${this.error}`);
+      // Ping is a standard HA WebSocket command, independent of Football News.
+      // It identifies an unresponsive HA connection vs an integration handler
+      // that is slow or unregistered. Never block the retry on this probe.
+      void this.request({type:'ping'}, 2500, true).then(() =>
+        this.diagnostic('ha_ping_ok', `trace=${trace} connection_healthy`), err =>
+        this.diagnostic('ha_ping_failed', `trace=${trace} error=${String(err?.message||err).slice(0,100)}`));
       console.warn('[Football News] HA snapshot diagnostic',
         {backend:this._serverVersion || 'no_response',status:this._serverStatus,
          hasServerResponse:this._receivedSnapshot});
@@ -1410,7 +1509,7 @@ class FootballNewsPanel extends HTMLElement {
     if (close && (close === event.target || close.classList.contains('modal-close'))) {
       this.modal = null; this._matchWasLiveAt = 0; this.render(); return;
     }
-    const element = event.target.closest('[data-menu],[data-open-clubs],[data-reload-leagues],[data-tab],[data-league],[data-club],[data-match-star],[data-detail],[data-club-detail],[data-refresh],[data-sound],[data-month-fetch],[data-month-more],[data-round-prev],[data-round-next],[data-quick-setup],[data-team-load],[data-restore-cache]');
+    const element = event.target.closest('[data-menu],[data-open-clubs],[data-reload-leagues],[data-tab],[data-league],[data-club],[data-match-star],[data-detail],[data-club-detail],[data-refresh],[data-sound],[data-month-fetch],[data-month-more],[data-round-prev],[data-round-next],[data-quick-setup],[data-team-load],[data-restore-cache],[data-toggle-diagnostics],[data-copy-diagnostics]');
     if (!element) return;
     const data = element.dataset;
     if (data.menu !== undefined) {
@@ -1464,12 +1563,27 @@ class FootballNewsPanel extends HTMLElement {
       } catch (err) {this.monthData={error:true,league:this.selectedLeague,month,fixtures:[],message:String(err?.message||err).slice(0,200)};}
       this.render();return;
     }
+    if (data.toggleDiagnostics !== undefined) {
+      this._diagOpen = !this._diagOpen; this.render(); return;
+    }
+    if (data.copyDiagnostics !== undefined) {
+      const report = this.diagnosticText();
+      try {
+        if (typeof navigator?.clipboard?.writeText !== 'function') throw Error('Clipboard API unavailable');
+        await navigator.clipboard.writeText(report);
+        this.diagnostic('log_copied', `lines=${this._diagEvents.length}`);
+      } catch (error) {
+        this.diagnostic('log_copy_failed', String(error?.message||error).slice(0,80));
+      }
+      this.render(); return;
+    }
     if (data.restoreCache !== undefined) {
       // Unlike a regular refresh, this always starts a new HA Store request.
       // Before this fix, load() silently returned while _loading was true,
       // making the button appear broken on the first Companion page visit.
       if (Date.now()-this._lastManualRetry<800) return;
       this._lastManualRetry=Date.now();
+      this.diagnostic('manual_storage_retry', `previous_trace=${this._lastTrace||'none'}`);
       this._registryPending=true;
       this._needsHydration=true;
       this.error='';
@@ -2371,11 +2485,13 @@ class FootballNewsPanel extends HTMLElement {
               <span class="stadium-top-kicker">Stadium Night</span>
               <div class="toolbar-actions">
                 ${this.themeSwitcher()}
+                <button class="refresh-icon" data-toggle-diagnostics title="Log chẩn đoán Football News" aria-label="Log chẩn đoán" style="font-size:14px">LOG</button>
                 <button class="refresh-icon" data-refresh title="${this.t('refresh')}" aria-label="${this.t('refresh')}">↻</button>
               </div>
             </header>
             <div class="shell"><main class="main">
               ${this.leagueMasthead(selectOptions,leagueOptions)}
+              ${this.diagnosticMarkup()}
               <div class="stadium-body">
                 <div class="fn-page-view">
       ${this.tab==='clubs'?`<div class="fav-launch"><small>${favourites.length}/5 ${this.t('favourites')}</small></div>`:''}
@@ -2383,7 +2499,7 @@ class FootballNewsPanel extends HTMLElement {
       ${body||(!setupNotice && noSavedData?
         `<section class="fn-hydration" role="status" aria-live="polite"><div><strong>${esc(this.locale==='vi'?'Chưa có dữ liệu đã lưu trên Home Assistant':'No saved Home Assistant data yet')}</strong><p>${esc(this._espnWaitSeconds>0?`Lần đầu cài đặt hoặc cache không còn hợp lệ. Đang ưu tiên kiểm tra HA Store; ESPN sẽ được thử sau khoảng ${Math.ceil(this._espnWaitSeconds)} giây. Bạn có thể ở nguyên trang.`:'Đã kiểm tra HA Store nhưng chưa có dữ liệu hợp lệ. Đang chờ ESPN đồng bộ lần đầu; trang sẽ tự hiển thị khi nhận được kết quả.')}</p><button type="button" data-restore-cache>Đọc lại cache HA</button></div></section>`:
         !setupNotice && !liveFeedReady && (this._needsHydration || this.tab==='overview')?
-        `<section class="fn-hydration" role="status" aria-live="polite"><span class="fn-hydration-spinner" aria-hidden="true"></span><div><strong>${esc(this.locale==='vi'?'Đang khôi phục dữ liệu từ Home Assistant':'Restoring data from Home Assistant')}</strong><p>${esc(this.locale==='vi'?'Đang đọc dữ liệu đã lưu trên HA. Trang tự thử lại nếu giải đấu chưa sẵn sàng, không cần thoát ra vào lại.':'Reading the HA-saved snapshot. This page retries automatically without navigation.')}</p><button type="button" data-restore-cache>${esc(this.locale==='vi'?'Đọc lại dữ liệu đã lưu':'Retry saved data')}</button><p class="fn-ha-status">${esc(this.locale==='vi'?'Trạng thái máy chủ':'Server status')}: ${esc(this._serverVersion||'chưa phản hồi')} · ${esc(this._serverStatus?`Giải HA: ${this._serverStatus.native_entries}; cache có dữ liệu: ${this._serverStatus.restored_feeds}`:(this.error||this.haConnectionDiagnostic()))}</p>${this._serverVersion && this._serverVersion!=='2026.11.27.2'?`<p class="warn">Phiên bản frontend/backend không khớp. Hãy khởi động lại HA và xóa cache trang.</p>`:''}</div></section>`:
+        `<section class="fn-hydration" role="status" aria-live="polite"><span class="fn-hydration-spinner" aria-hidden="true"></span><div><strong>${esc(this.locale==='vi'?'Đang khôi phục dữ liệu từ Home Assistant':'Restoring data from Home Assistant')}</strong><p>${esc(this.locale==='vi'?'Đang đọc dữ liệu đã lưu trên HA. Trang tự thử lại nếu giải đấu chưa sẵn sàng, không cần thoát ra vào lại.':'Reading the HA-saved snapshot. This page retries automatically without navigation.')}</p><button type="button" data-restore-cache>${esc(this.locale==='vi'?'Đọc lại dữ liệu đã lưu':'Retry saved data')}</button> <button type="button" data-toggle-diagnostics>Log chẩn đoán</button><p class="fn-ha-status">${esc(this.locale==='vi'?'Trạng thái máy chủ':'Server status')}: ${esc(this._serverVersion||'chưa phản hồi')} · ${esc(this._serverStatus?`Giải HA: ${this._serverStatus.native_entries}; cache có dữ liệu: ${this._serverStatus.restored_feeds}`:(this.error||this.haConnectionDiagnostic()))}</p>${this._serverVersion && this._serverVersion!=='2026.11.30.1'?`<p class="warn">Phiên bản frontend/backend không khớp. Hãy khởi động lại HA và xóa cache trang.</p>`:''}</div></section>`:
         `<div class="quiet">${esc(this.t(this.tab==='live'?'noLive':'none'))}</div>`)}
                 </div>
                 <div class="fn-dialog-host">${this.modalMarkup()}</div>
@@ -2395,6 +2511,10 @@ class FootballNewsPanel extends HTMLElement {
   }
 }
 const FN_FIRST_OPEN_STYLE = `
+.fn-trace{max-width:100%;margin:12px 2vw;padding:12px;border:1px solid var(--fn-border);border-radius:12px;background:var(--fn-card);color:var(--fn-text)}
+.fn-trace-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px}
+.fn-trace-bar button{border:1px solid var(--skin-primary);background:transparent;color:inherit;border-radius:8px;padding:6px 10px;cursor:pointer}
+.fn-trace pre{font:11px/1.5 ui-monospace,monospace;max-height:270px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--fn-muted)}
 .fn-hydration{display:flex;align-items:flex-start;gap:17px;max-width:650px;margin:18px auto;
  padding:22px;border:1px solid var(--fn-border);border-radius:17px;background:var(--fn-card);color:var(--fn-text)}
 .fn-hydration p{margin:6px 0 14px;color:var(--fn-muted);line-height:1.55}
@@ -3077,3 +3197,5 @@ const FN_MATCH_DETAIL_V35_STYLES = `
 `;
 
 if(!customElements.get('football-news-panel')) customElements.define('football-news-panel',FootballNewsPanel);
+
+/* First-open diagnostics: intentionally local to this panel session. */
